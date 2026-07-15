@@ -9,3 +9,5 @@ __pycache__/
 *.pyc
 background_music.mp3
 output_podcast.mp3
+.DS_Store
+moveflow_podcast.mp3

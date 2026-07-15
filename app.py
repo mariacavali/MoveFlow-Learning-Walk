@@ -1,13 +1,87 @@
+from pathlib import Path
+
 import gradio as gr
 
+from audio_mixer import mix_voice_and_music
+from background_music import get_background_music
 from document_reader import read_uploaded_file
 from generator import generate_session
+from moveflow_subject_feature import detect_subject
 from podcast import generate_podcast_audio
-from background_music import get_background_music
 from youtube_input import get_youtube_transcript
 
 
-def create_learning_walk(uploaded_file, pasted_text, youtube_url, music_enabled):
+BASE_DIR = Path(__file__).resolve().parent
+ASSETS_DIR = BASE_DIR / "assets"
+
+CHARACTER_IMAGES = {
+    "science": ASSETS_DIR / "character_science.png",
+    "music": ASSETS_DIR / "character_music.png",
+    "business": ASSETS_DIR / "character_business.png",
+    "psychology": ASSETS_DIR / "character_psychology.png",
+    "language": ASSETS_DIR / "character_language.png",
+    "miscellaneous": ASSETS_DIR / "character_general.png",
+}
+
+SUBJECT_MESSAGES = {
+    "science": "🔬 Looks like you are learning something scientific today.",
+    "music": "🎵 Your music learning walk is warming up.",
+    "business": "💼 Your business learning walk is being prepared.",
+    "psychology": "🧠 Let’s explore how the mind works.",
+    "language": "🌍 Your language learning walk is being prepared.",
+    "miscellaneous": "✨ Your learning walk is being prepared.",
+}
+
+
+def character_path(subject_key: str) -> str:
+    path = CHARACTER_IMAGES.get(
+        subject_key,
+        CHARACTER_IMAGES["miscellaneous"],
+    )
+
+    if not path.is_file():
+        return str(CHARACTER_IMAGES["miscellaneous"])
+
+    return str(path)
+
+
+def initial_character_path() -> str:
+    return character_path("miscellaneous")
+
+
+def loading_state():
+    return (
+        initial_character_path(),
+        "✨ Reading your material and preparing your learning walk...",
+    )
+
+
+def valid_audio_path(audio_path) -> str:
+    if not audio_path:
+        raise RuntimeError("The podcast generator did not return an audio file.")
+
+    path = Path(audio_path).expanduser()
+
+    if not path.is_absolute():
+        path = BASE_DIR / path
+
+    path = path.resolve()
+
+    if not path.is_file():
+        raise RuntimeError(f"The podcast audio file was not created: {path}")
+
+    if path.stat().st_size == 0:
+        raise RuntimeError("The podcast audio file is empty.")
+
+    return str(path)
+
+
+def create_learning_walk(
+    uploaded_file,
+    pasted_text,
+    youtube_url,
+    music_enabled,
+):
     try:
         if pasted_text and pasted_text.strip():
             study_material = pasted_text.strip()
@@ -17,53 +91,141 @@ def create_learning_walk(uploaded_file, pasted_text, youtube_url, music_enabled)
 
         elif youtube_url and youtube_url.strip():
             transcript, error = get_youtube_transcript(youtube_url)
+
             if error:
-                return error, None, None
+                return (
+                    error,
+                    gr.update(value=None, visible=False),
+                    initial_character_path(),
+                    "⚠️ YouTube transcript unavailable.",
+                )
+
             study_material = transcript
 
         else:
-            return "⚠️ Please upload a document, paste text, or add a YouTube link first.", None, None
+            return (
+                "⚠️ Please upload a document, paste text, or add a YouTube link first.",
+                gr.update(value=None, visible=False),
+                initial_character_path(),
+                "Add study material to begin.",
+            )
 
-        if not study_material.strip():
+        if not study_material or not study_material.strip():
             return (
                 "⚠️ No readable text was found. "
-                "The PDF may contain scanned images instead of selectable text."
-            ), None, None
+                "The PDF may contain scanned images instead of selectable text.",
+                gr.update(value=None, visible=False),
+                initial_character_path(),
+                "⚠️ No readable study material found.",
+            )
+
+        subject_key = detect_subject(study_material)
+        selected_character = character_path(subject_key)
+        subject_message = SUBJECT_MESSAGES.get(
+            subject_key,
+            SUBJECT_MESSAGES["miscellaneous"],
+        )
 
         result_text = generate_session(study_material)
-        audio_path = generate_podcast_audio(result_text)
 
-        music_path = None
+        if not result_text or not str(result_text).strip():
+            raise RuntimeError("The learning-walk generator returned no text.")
+
+        podcast_text = str(result_text)[:4000]
+        voice_audio_path = valid_audio_path(
+            generate_podcast_audio(podcast_text)
+        )
+
+        final_audio_path = voice_audio_path
+        final_status = f"{subject_message} ✅ Podcast ready."
+
         if music_enabled:
-            music_path = get_background_music(study_material)
+            try:
+                music_path = get_background_music(study_material)
 
-        return result_text, audio_path, music_path
+                if music_path:
+                    music_file = Path(music_path).expanduser()
+
+                    if not music_file.is_absolute():
+                        music_file = BASE_DIR / music_file
+
+                    music_file = music_file.resolve()
+
+                    if music_file.is_file() and music_file.stat().st_size > 0:
+                        mixed_path = mix_voice_and_music(
+                            voice_path=voice_audio_path,
+                            music_path=str(music_file),
+                        )
+                        final_audio_path = valid_audio_path(mixed_path)
+                        final_status = (
+                            f"{subject_message} ✅ Podcast with background music ready."
+                        )
+                    else:
+                        final_status = (
+                            f"{subject_message} ✅ Podcast ready. "
+                            "Background music was unavailable, so voice-only audio was used."
+                        )
+                else:
+                    final_status = (
+                        f"{subject_message} ✅ Podcast ready. "
+                        "Background music was unavailable, so voice-only audio was used."
+                    )
+
+            except Exception as music_error:
+                print(
+                    "Background music failed; using voice-only audio:",
+                    music_error,
+                )
+                final_audio_path = voice_audio_path
+                final_status = (
+                    f"{subject_message} ✅ Podcast ready. "
+                    "Background music was unavailable, so voice-only audio was used."
+                )
+
+        final_audio_path = valid_audio_path(final_audio_path)
+
+        return (
+            result_text,
+            gr.update(
+                value=final_audio_path,
+                visible=True,
+            ),
+            selected_character,
+            final_status,
+        )
 
     except Exception as error:
-        return f"⚠️ Something went wrong: {error}", None, None
+        print(f"ERROR in create_learning_walk: {error}")
+
+        return (
+            f"⚠️ Something went wrong: {error}",
+            gr.update(value=None, visible=False),
+            initial_character_path(),
+            f"⚠️ {error}",
+        )
 
 
-def toggle_music_player(is_enabled):
-    return gr.update(visible=is_enabled)
+def update_input_visibility(source_type):
+    return (
+        gr.update(visible=source_type == "Upload document"),
+        gr.update(visible=source_type == "Paste text"),
+        gr.update(visible=source_type == "YouTube link"),
+    )
 
 
 custom_css = """
 @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
 
 :root {
-    --bg-cream: #f6f5f0;
-    --card-bg: #fdfcfa;
-    --primary: #5b4fc7;
-    --accent-pink: #d1439a;
-    --accent-pink-light: #fbe9ef;
-    --accent-lavender-light: #eef1ff;
-    --accent-green: #6fcf97;
-    --accent-green-light: #e9f7ee;
-    --accent-blue: #7b9ef0;
-    --accent-blue-light: #eef2ff;
+    --bg-warm: #fdfcfa;
+    --card-white: #ffffff;
+    --border-soft: #ece8df;
+    --pill-bg: #f6f5f0;
+    --pink: #e7c2d6;
+    --pink-soft: #fff3f8;
+    --periwinkle: #c7d3f7;
     --text-dark: #211f1a;
-    --text-muted: #6b6a8a;
-    --border-soft: #f0eee8;
+    --text-muted: #76736c;
 }
 
 * {
@@ -71,83 +233,122 @@ custom_css = """
 }
 
 body {
-    background: var(--bg-cream);
+    background: var(--bg-warm) !important;
 }
 
 .gradio-container {
-    max-width: 1200px !important;
+    max-width: 1080px !important;
     margin: 0 auto !important;
-    padding: 32px 24px !important;
-}
-
-#main-card {
-    background: var(--card-bg) !important;
-    border-radius: 32px !important;
-    padding: 36px !important;
-    box-shadow: 0 24px 70px rgba(61, 74, 143, 0.10) !important;
-    border: 1px solid var(--border-soft) !important;
+    padding: 42px 28px 60px !important;
+    background: var(--bg-warm) !important;
 }
 
 #header {
     text-align: center;
-    margin-bottom: 28px;
+    margin-bottom: 14px;
+}
+
+#header .logo-chip {
+    display: inline-block;
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    background: linear-gradient(135deg, var(--pink), var(--periwinkle));
+    vertical-align: middle;
+    margin-right: 10px;
 }
 
 #header h1 {
-    font-size: 44px;
+    display: inline;
+    font-size: 30px;
     font-weight: 800;
-    margin-bottom: 6px;
+    letter-spacing: -0.02em;
     color: var(--text-dark);
-    letter-spacing: -0.5px;
+    vertical-align: middle;
 }
 
 #header p {
     color: var(--text-muted);
-    font-size: 17px;
+    font-size: 16px;
     font-weight: 500;
+    margin-top: 12px;
 }
 
 #working-box {
-    background: linear-gradient(90deg, var(--primary), var(--accent-pink));
-    color: white;
-    padding: 16px;
-    border-radius: 22px;
-    text-align: center;
-    font-weight: 600;
-    font-size: 14px;
-}
-
-#future-box {
-    background: var(--border-soft);
+    max-width: 660px;
+    margin: 0 auto 34px;
+    background: var(--pill-bg);
     color: var(--text-muted);
-    padding: 16px;
-    border-radius: 22px;
+    padding: 12px 18px;
+    border-radius: 999px;
     text-align: center;
-    font-weight: 500;
-    font-size: 14px;
+    font-weight: 700;
+    font-size: 12.5px;
 }
 
 #input-panel,
 #output-panel {
     border: 1px solid var(--border-soft) !important;
     border-radius: 28px !important;
-    padding: 22px !important;
-    background: var(--card-bg) !important;
+    padding: 28px !important;
+    background: var(--card-white) !important;
+}
+
+#output-panel {
+    background: linear-gradient(180deg, #ffffff 0%, #fdf6fa 100%) !important;
 }
 
 #upload-box {
-    border: 2px dashed var(--accent-pink) !important;
-    border-radius: 20px !important;
-    background: var(--accent-pink-light) !important;
+    border: 2px dashed #d77fa7 !important;
+    border-radius: 22px !important;
+    background: var(--pink-soft) !important;
+}
+
+/* BUG 2 FIX: force all upload-box text and icons to dark colors */
+#upload-box,
+#upload-box *,
+#upload-box span,
+#upload-box p,
+#upload-box div,
+#upload-box button,
+#upload-box svg {
+    color: #211f1a !important;
+    fill: #211f1a !important;
+    font-weight: 700 !important;
+    opacity: 1 !important;
 }
 
 #paste-box textarea {
     min-height: 220px !important;
-    border-radius: 18px !important;
+    border-radius: 22px !important;
+    border: 1px solid var(--border-soft) !important;
+    background: var(--pill-bg) !important;
+    color: var(--text-dark) !important;
 }
 
 #youtube-box input {
-    border-radius: 14px !important;
+    border-radius: 16px !important;
+    border: 1px solid var(--border-soft) !important;
+    background: var(--pill-bg) !important;
+    color: var(--text-dark) !important;
+}
+
+#source-selector {
+    margin-bottom: 14px !important;
+}
+
+#source-selector label {
+    color: var(--text-dark) !important;
+    font-weight: 700 !important;
+}
+
+#source-selector .wrap {
+    gap: 8px !important;
+}
+
+#source-selector input + span {
+    color: var(--text-dark) !important;
+    font-weight: 700 !important;
 }
 
 #music-toggle {
@@ -155,163 +356,190 @@ body {
 }
 
 #generate-button {
-    background: var(--accent-pink) !important;
-    color: white !important;
+    background: linear-gradient(135deg, var(--pink), var(--periwinkle)) !important;
+    color: var(--text-dark) !important;
     border: none !important;
-    border-radius: 18px !important;
-    min-height: 58px !important;
-    font-size: 17px !important;
-    font-weight: 700 !important;
+    border-radius: 999px !important;
+    min-height: 56px !important;
+    font-size: 16px !important;
+    font-weight: 800 !important;
     margin-top: 14px !important;
 }
 
-#podcast-audio {
-    border-radius: 18px !important;
-    border-left: 5px solid var(--accent-blue) !important;
-    background: var(--accent-blue-light) !important;
-    padding: 4px !important;
+#character-image {
+    border-radius: 24px !important;
+    overflow: hidden !important;
+    border: 1px solid var(--border-soft) !important;
+    background: #fffaf1 !important;
 }
 
-#music-audio {
-    border-radius: 18px !important;
-    border-left: 5px solid var(--accent-green) !important;
-    background: var(--accent-green-light) !important;
-    padding: 4px !important;
+#status-card {
+    margin: 8px 0 14px !important;
+    padding: 12px 14px !important;
+    border-radius: 16px !important;
+    background: var(--pill-bg) !important;
+    color: var(--text-dark) !important;
+    font-weight: 700 !important;
+}
+
+#podcast-audio {
+    border-radius: 22px !important;
+    border: 1px solid var(--border-soft) !important;
+    background: var(--card-white) !important;
+    padding: 6px !important;
 }
 
 #result-card {
-    padding: 16px !important;
-    background: var(--accent-lavender-light) !important;
-    border-radius: 18px !important;
+    padding: 18px !important;
+    background: var(--card-white) !important;
+    border: 1px solid var(--border-soft) !important;
+    border-radius: 22px !important;
     color: var(--text-dark) !important;
 }
 
-.future-button {
-    background: var(--border-soft) !important;
-    color: var(--text-muted) !important;
-    border: none !important;
-    border-radius: 16px !important;
-    opacity: 0.9;
-}
-
 @media (max-width: 768px) {
-    .gradio-container { padding: 12px !important; }
-    #main-card { padding: 18px !important; border-radius: 22px !important; }
-    #header h1 { font-size: 32px; }
+    .gradio-container {
+        padding: 16px !important;
+    }
+
+    #input-panel,
+    #output-panel {
+        padding: 20px !important;
+    }
 }
 """
 
 
 with gr.Blocks() as demo:
-    with gr.Column(elem_id="main-card"):
-
-        gr.HTML(
-            """
-            <div id="header">
-                <h1>🚶 MoveFlow</h1>
-                <p>Turn study material into an active AI-powered learning walk.</p>
-            </div>
-            """
-        )
-
-        with gr.Row():
-            gr.HTML(
-                """
-                <div id="working-box">
-                    ✓ WORKING: Text · PDF · DOCX · TXT · YouTube · AI generation · Podcast audio · Background music
-                </div>
-                """
-            )
-
-            gr.HTML(
-                """
-                <div id="future-box">
-                    FUTURE: Video transcription · Timers
-                </div>
-                """
-            )
-
-        with gr.Row(equal_height=False):
-
-            with gr.Column(elem_id="input-panel"):
-                gr.Markdown("## Add study material")
-
-                with gr.Tabs():
-                    with gr.Tab("📄 Upload document"):
-                        uploaded_file = gr.File(
-                            label="Upload PDF, DOCX, or TXT",
-                            file_types=[".pdf", ".docx", ".txt"],
-                            type="filepath",
-                            elem_id="upload-box"
-                        )
-
-                    with gr.Tab("✍️ Paste text"):
-                        pasted_text = gr.Textbox(
-                            label="Study material",
-                            lines=10,
-                            placeholder="Paste your lesson, article, or notes here...",
-                            elem_id="paste-box"
-                        )
-
-                    with gr.Tab("🎥 YouTube link"):
-                        youtube_url = gr.Textbox(
-                            label="YouTube URL",
-                            placeholder="https://www.youtube.com/watch?v=...",
-                            elem_id="youtube-box"
-                        )
-
-                music_toggle = gr.Checkbox(
-                    label="🎵 Background music",
-                    value=True,
-                    elem_id="music-toggle"
-                )
-
-                generate_button = gr.Button(
-                    "✨ Generate Learning Walk",
-                    elem_id="generate-button"
-                )
-
-            with gr.Column(elem_id="output-panel"):
-                gr.Markdown("## Your learning walk")
-
-                audio_output = gr.Audio(
-                    label="🎧 Listen as a podcast",
-                    type="filepath",
-                    elem_id="podcast-audio"
-                )
-
-                music_output = gr.Audio(
-                    label="🎵 Background music (matched to topic)",
-                    type="filepath",
-                    elem_id="music-audio",
-                    visible=True
-                )
-
-                with gr.Accordion("📄 View full text", open=False):
-                    result = gr.Markdown(
-                        "Your generated session will appear here.",
-                        elem_id="result-card"
-                    )
-
-        gr.Markdown("## Future features — not active yet")
-
-        with gr.Row():
-            gr.Button("Video transcription", interactive=False, elem_classes=["future-button"])
-            gr.Button("Walking timers", interactive=False, elem_classes=["future-button"])
-            gr.Button("Mobile app", interactive=False, elem_classes=["future-button"])
-
-    music_toggle.change(
-        fn=toggle_music_player,
-        inputs=[music_toggle],
-        outputs=[music_output]
+    gr.HTML(
+        """
+        <div id="header">
+            <span class="logo-chip"></span>
+            <h1>MoveFlow</h1>
+            <p>Turn any study material into a 5-minute walking podcast.</p>
+        </div>
+        """
     )
 
-    generate_button.click(
+    gr.HTML(
+        """
+        <div id="working-box">
+            Text · PDF · DOCX · TXT · YouTube · AI learning walk · Podcast · Optional music
+        </div>
+        """
+    )
+
+    with gr.Row(equal_height=False):
+        with gr.Column(elem_id="input-panel"):
+            gr.Markdown("## Add study material")
+
+            source_type = gr.Radio(
+                choices=["Upload document", "Paste text", "YouTube link"],
+                value="Upload document",
+                label="Choose input type",
+                elem_id="source-selector",
+            )
+
+            with gr.Group(visible=True) as upload_group:
+                uploaded_file = gr.File(
+                    label="Upload PDF, DOCX, or TXT",
+                    file_types=[".pdf", ".docx", ".txt"],
+                    type="filepath",
+                    elem_id="upload-box",
+                )
+
+            with gr.Group(visible=False) as paste_group:
+                pasted_text = gr.Textbox(
+                    label="Paste your study material",
+                    lines=10,
+                    placeholder="Paste your notes, article, or study material here...",
+                    elem_id="paste-box",
+                )
+
+            with gr.Group(visible=False) as youtube_group:
+                youtube_url = gr.Textbox(
+                    label="Paste YouTube URL",
+                    placeholder="https://www.youtube.com/watch?v=...",
+                    elem_id="youtube-box",
+                )
+
+            music_toggle = gr.Checkbox(
+                label="🎵 Include background music",
+                value=True,
+                elem_id="music-toggle",
+            )
+
+            generate_button = gr.Button(
+                "✨ Generate Learning Walk",
+                elem_id="generate-button",
+            )
+
+        with gr.Column(elem_id="output-panel"):
+            gr.Markdown("## Your learning walk")
+
+            character_output = gr.Image(
+                value=initial_character_path(),
+                label=None,
+                show_label=False,
+                interactive=False,
+                type="filepath",
+                height=300,
+                elem_id="character-image",
+            )
+
+            status_output = gr.Markdown(
+                "Add study material to begin.",
+                elem_id="status-card",
+            )
+
+            audio_output = gr.Audio(
+                value=None,
+                label="🎧 Listen as a podcast",
+                type="filepath",
+                visible=False,
+                elem_id="podcast-audio",
+            )
+
+            with gr.Accordion("📄 View full text", open=False):
+                result = gr.Markdown(
+                    "Your generated session will appear here.",
+                    elem_id="result-card",
+                )
+
+    source_type.change(
+        fn=update_input_visibility,
+        inputs=[source_type],
+        outputs=[upload_group, paste_group, youtube_group],
+        queue=False,
+    )
+
+    generation_event = generate_button.click(
+        fn=loading_state,
+        inputs=[],
+        outputs=[character_output, status_output],
+        queue=False,
+    )
+
+    generation_event.then(
         fn=create_learning_walk,
-        inputs=[uploaded_file, pasted_text, youtube_url, music_toggle],
-        outputs=[result, audio_output, music_output]
+        inputs=[
+            uploaded_file,
+            pasted_text,
+            youtube_url,
+            music_toggle,
+        ],
+        outputs=[
+            result,
+            audio_output,
+            character_output,
+            status_output,
+        ],
     )
 
 
 if __name__ == "__main__":
-    demo.launch(css=custom_css, max_file_size="200mb", share=True)
+    demo.launch(
+        css=custom_css,
+        max_file_size="200mb",
+        share=True,
+    )
