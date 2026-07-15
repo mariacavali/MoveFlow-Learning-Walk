@@ -2,3 +2,10 @@
 .env
 __pycache__/
 *.pyc
+.env
+.venv/
+.gradio/
+__pycache__/
+*.pyc
+background_music.mp3
+output_podcast.mp3
