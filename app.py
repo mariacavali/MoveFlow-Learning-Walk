@@ -1,4 +1,5 @@
 from pathlib import Path
+from uuid import uuid4
 
 import gradio as gr
 
@@ -83,6 +84,11 @@ def create_learning_walk(
     music_enabled,
 ):
     try:
+        print(
+            f"Music toggle received: {music_enabled!r} "
+            f"(type={type(music_enabled).__name__})"
+        )
+
         if pasted_text and pasted_text.strip():
             study_material = pasted_text.strip()
 
@@ -132,14 +138,23 @@ def create_learning_walk(
             raise RuntimeError("The learning-walk generator returned no text.")
 
         podcast_text = str(result_text)[:4000]
+
+        # Use a unique filename on every run.
+        # This prevents the browser from replaying a previously cached mixed file.
+        run_id = uuid4().hex[:10]
+        voice_output_path = BASE_DIR / f"output_podcast_{run_id}.mp3"
+
         voice_audio_path = valid_audio_path(
-            generate_podcast_audio(podcast_text)
+            generate_podcast_audio(
+                podcast_text,
+                output_path=str(voice_output_path),
+            )
         )
 
         final_audio_path = voice_audio_path
-        final_status = f"{subject_message} ✅ Podcast ready."
+        final_status = f"{subject_message} ✅ Voice-only podcast ready."
 
-        if music_enabled:
+        if music_enabled is True:
             try:
                 music_path = get_background_music(study_material)
 
@@ -152,9 +167,14 @@ def create_learning_walk(
                     music_file = music_file.resolve()
 
                     if music_file.is_file() and music_file.stat().st_size > 0:
+                        mixed_output_path = (
+                            BASE_DIR / f"moveflow_podcast_{run_id}.mp3"
+                        )
+
                         mixed_path = mix_voice_and_music(
                             voice_path=voice_audio_path,
                             music_path=str(music_file),
+                            output_path=str(mixed_output_path),
                         )
                         final_audio_path = valid_audio_path(mixed_path)
                         final_status = (
@@ -465,7 +485,7 @@ with gr.Blocks() as demo:
 
             music_toggle = gr.Checkbox(
                 label="🎵 Include background music",
-                value=True,
+                value=False,
                 elem_id="music-toggle",
             )
 
